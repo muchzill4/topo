@@ -3,13 +3,10 @@
 package term_test
 
 import (
-	"context"
 	"errors"
 	"io"
 	"os"
 	"slices"
-	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -84,116 +81,23 @@ func TestReadPrompt(t *testing.T) {
 		assert.Equal(t, []string{"", "value is required", ""}, slices.Compact(errorsShown))
 	})
 
-	t.Run("foreground actions", func(t *testing.T) {
-		t.Run("Ctrl+R restores the default value without submitting", func(t *testing.T) {
-			initial := "sour"
-			defaultValue := "sweet"
-			inputAfterCtrlR := "yellow"
-			enter := "\r"
-			terminal := newTestPTY(t, initial+string(term.CtrlR)+inputAfterCtrlR+enter)
-			prompt := term.Prompt{Actions: []term.PromptAction{term.NewForegroundAction(term.CtrlR, defaultValue)}}
+	for _, shortcut := range []struct {
+		name string
+		key  string
+	}{
+		{name: "Ctrl+R", key: "\x12"},
+		{name: "Ctrl+O", key: "\x0f"},
+	} {
+		t.Run("ignores "+shortcut.name+" while editing", func(t *testing.T) {
+			terminal := newTestPTY(t, "!"+shortcut.key+"edited\r")
+			prompt := term.Prompt{Initial: "hello"}
 
 			got, err := term.ReadPrompt(terminal, terminal, prompt)
 
 			require.NoError(t, err)
-			assert.Equal(t, defaultValue+inputAfterCtrlR, got)
+			assert.Equal(t, "hello!edited", got)
 		})
-	})
-
-	t.Run("background actions", func(t *testing.T) {
-		const actionShortcut = '\x14' // Ctrl+T
-
-		t.Run("background action fills the prompt without submitting", func(t *testing.T) {
-			const actionValue = "I am your father"
-			terminal, sendKeys := newTestPTYWithInput(t, string(actionShortcut))
-			var submitEdit sync.Once
-			choose := func(context.Context) (string, error) { return actionValue, nil }
-			prompt := term.Prompt{
-				Initial: "original",
-				Actions: []term.PromptAction{term.NewBackgroundAction(actionShortcut, choose)},
-				Hint: func(input, _ string) string {
-					if input == actionValue {
-						submitEdit.Do(func() { assert.NoError(t, sendKeys(" Luke!\r")) })
-					}
-					return ""
-				},
-			}
-
-			got, err := term.ReadPrompt(terminal, terminal, prompt)
-
-			require.NoError(t, err)
-			assert.Equal(t, "I am your father Luke!", got)
-		})
-
-		t.Run("shows feedback when a background action is already running", func(t *testing.T) {
-			terminal := newTestPTY(t, strings.Repeat(string(actionShortcut), 2)+"\x03")
-			shown := make(chan struct{}, 1)
-			choose := func(ctx context.Context) (string, error) {
-				<-ctx.Done()
-				return "", ctx.Err()
-			}
-			prompt := term.Prompt{
-				Actions: []term.PromptAction{term.NewBackgroundAction(actionShortcut, choose)},
-				Hint: func(_, errorMsg string) string {
-					if errorMsg == "Action already running" {
-						select {
-						case shown <- struct{}{}:
-						default:
-						}
-					}
-					return errorMsg
-				},
-			}
-
-			_, err := term.ReadPrompt(terminal, terminal, prompt)
-
-			require.ErrorIs(t, err, readline.ErrInterrupt)
-			assert.Len(t, shown, 1)
-		})
-
-		t.Run("Enter submits edits and discards the late result", func(t *testing.T) {
-			terminal := newTestPTY(t, "!"+string(actionShortcut)+"typed\r")
-			cancellation := make(chan error, 1)
-			action := term.NewBackgroundAction(actionShortcut, func(ctx context.Context) (string, error) {
-				<-ctx.Done()
-				cancellation <- ctx.Err()
-				return "discard this", nil
-			})
-			prompt := term.Prompt{Initial: "original", Actions: []term.PromptAction{action}}
-
-			got, err := term.ReadPrompt(terminal, terminal, prompt)
-
-			require.NoError(t, err)
-			assert.Equal(t, "original!typed", got)
-			select {
-			case err := <-cancellation:
-				assert.ErrorIs(t, err, context.Canceled)
-			case <-time.After(5 * time.Second):
-				t.Fatal("background action did not observe cancellation")
-			}
-		})
-
-		t.Run("Ctrl+C interrupts the prompt and cancels the action", func(t *testing.T) {
-			terminal := newTestPTY(t, string(actionShortcut)+"\x03")
-			cancellation := make(chan error, 1)
-			action := term.NewBackgroundAction(actionShortcut, func(ctx context.Context) (string, error) {
-				<-ctx.Done()
-				cancellation <- ctx.Err()
-				return "discard this", nil
-			})
-			prompt := term.Prompt{Actions: []term.PromptAction{action}}
-
-			_, err := term.ReadPrompt(terminal, terminal, prompt)
-
-			require.ErrorIs(t, err, readline.ErrInterrupt)
-			select {
-			case err := <-cancellation:
-				assert.ErrorIs(t, err, context.Canceled)
-			case <-time.After(5 * time.Second):
-				t.Fatal("background action did not observe cancellation")
-			}
-		})
-	})
+	}
 
 	t.Run("returns an interrupt on cancellation", func(t *testing.T) {
 		terminal := newTestPTY(t, "\x03")
@@ -214,12 +118,6 @@ func drainPTYOutput(output io.Reader) error {
 }
 
 func newTestPTY(t *testing.T, keys string) *os.File {
-	t.Helper()
-	terminal, _ := newTestPTYWithInput(t, keys)
-	return terminal
-}
-
-func newTestPTYWithInput(t *testing.T, keys string) (*os.File, func(string) error) {
 	t.Helper()
 	master, terminal, err := pty.Open()
 	require.NoError(t, err)
@@ -259,5 +157,5 @@ func newTestPTYWithInput(t *testing.T, keys string) (*os.File, func(string) erro
 			<-watchdogDone
 		}
 	})
-	return terminal, sendKeys
+	return terminal
 }
